@@ -329,7 +329,9 @@ class KngClient:
         data["txtLogin"] = self._email
         data["__EVENTTARGET"] = "btLoginEntra"
         data["__EVENTARGUMENT"] = ""
+        first_page = self._html
         await self._post_form(form, data, "E-Mail senden")
+        await self._continue_portal_login(first_page)
 
         password_sent = False
         for step in range(12):
@@ -348,12 +350,69 @@ class KngClient:
             if await self._auto_submit_form():
                 continue
             if urlsplit(self._url).netloc == urlsplit(BASE_URL).netloc and 'name="txtLogin"' in html:
-                raise KngError("Anmeldung", f"Wieder auf der KNG-Anmeldeseite: {page_summary(html)}")
+                raise KngError("Anmeldung", f"Wieder auf der KNG-Anmeldeseite: {self._login_diff('', html)[-300:]}")
             raise KngError(
                 "Anmeldung",
                 f"Unbekannte Seite {short_url(self._url)}: {page_summary(html)}",
             )
         raise KngError("Anmeldung", f"Zu viele Schritte, zuletzt {short_url(self._url)}")
+
+    def _redact(self, text: str) -> str:
+        text = text.replace(self._email, "<email>")
+        text = re.sub(r"[\w.+-]+@[\w-]+\.[\w.]+", "<email>", text)
+        return re.sub(r"\s+", " ", text)
+
+    def _login_diff(self, before: str, after: str) -> str:
+        """Describe what is new on the page after posting the e-mail."""
+        old_scripts = set(re.findall(r"<script[^>]*>(.*?)</script>", before, re.S))
+        new_scripts = [
+            sc.strip()
+            for sc in re.findall(r"<script[^>]*>(.*?)</script>", after, re.S)
+            if sc not in old_scripts and sc.strip()
+        ]
+        texts = []
+        for m in re.finditer(
+            r'<(?:span|div|td|p)[^>]*(?:class="[^"]*(?:err|message|hinweis)[^"]*"|id="(?:divErr_[^"]*|tblMessage|lbl[^"]*)")[^>]*>(.*?)</(?:span|div|td|p)>',
+            after,
+            re.S | re.I,
+        ):
+            t = unescape(re.sub(r"<[^>]+>", " ", m.group(1))).strip()
+            if t and t not in before:
+                texts.append(t)
+        parts = []
+        if new_scripts:
+            parts.append("Neue Skripte: " + " || ".join(self._redact(x)[:250] for x in new_scripts[:3]))
+        if texts:
+            parts.append("Texte: " + " | ".join(self._redact(t)[:150] for t in texts[:4]))
+        parts.append(page_summary(after))
+        return "; ".join(parts)
+
+    async def _continue_portal_login(self, first_page: str) -> None:
+        """After posting the e-mail the portal may redirect by script or need a challenge postback."""
+        for attempt in range(3):
+            html = self._html
+            if urlsplit(self._url).netloc != urlsplit(BASE_URL).netloc or 'name="txtLogin"' not in html:
+                return
+            m = re.search(
+                r"location(?:\.href)?\s*=\s*['\"]([^'\"]+)['\"]|location\.(?:replace|assign)\(\s*['\"]([^'\"]+)['\"]",
+                html.replace(first_page, "") if attempt == 0 else html,
+            )
+            target = (m.group(1) or m.group(2)) if m else None
+            if target and "Fehler.html" not in target:
+                await self._request("GET", urljoin(self._url, unescape(target)), "Skript-Weiterleitung")
+                continue
+            form = find_form(html, "frmLogin")
+            if form is not None and "btChallenge" in html and attempt < 2:
+                data = dict(form.fields)
+                data["txtLogin"] = self._email
+                data["__EVENTTARGET"] = "btChallenge"
+                data["__EVENTARGUMENT"] = ""
+                self.trace.append("Portal: " + self._login_diff(first_page, html)[:300])
+                await self._post_form(form, data, "Weiter zu Microsoft")
+                continue
+            break
+        if urlsplit(self._url).netloc == urlsplit(BASE_URL).netloc and 'name="txtLogin"' in self._html:
+            raise KngError("Anmeldung", "Portal leitet nicht zu Microsoft weiter: " + self._login_diff(first_page, self._html))
 
     async def _auto_submit_form(self) -> bool:
         """Submit the hidden form_post page that carries the sign-in result."""
