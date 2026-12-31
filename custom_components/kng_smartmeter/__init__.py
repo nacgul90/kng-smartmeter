@@ -15,12 +15,16 @@ type KngConfigEntry = ConfigEntry[KngCoordinator]
 
 async def async_setup_entry(hass: HomeAssistant, entry: KngConfigEntry) -> bool:
     coordinator = KngCoordinator(hass, entry)
-    # Do not fail the setup on errors: a failed setup is retried quickly by
-    # Home Assistant, and every retry would be a new login at KNG. Errors are
-    # shown as a notification and the next try is in a few hours.
-    await coordinator.async_refresh()
+    # Show the last known values right away, fetch in the background so the
+    # start of Home Assistant is not held up. A failed fetch does not fail the
+    # setup (that would be retried quickly, each retry a new login at KNG);
+    # errors are shown as a notification and the next try is in a few hours.
+    await coordinator.async_load_stored()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    entry.async_create_background_task(
+        hass, coordinator.async_refresh(), f"{DOMAIN} first refresh"
+    )
     return True
 
 

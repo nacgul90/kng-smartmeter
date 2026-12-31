@@ -62,7 +62,8 @@ class _Base(CoordinatorEntity[KngCoordinator], SensorEntity):
 
     @property
     def available(self) -> bool:
-        return super().available and self._data is not None and self._data.last_day is not None
+        # Keep showing the last known values even if a fetch failed.
+        return self._data is not None and self._data.last_day is not None
 
 
 class KngDaySensor(_Base):

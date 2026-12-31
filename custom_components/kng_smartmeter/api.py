@@ -33,8 +33,8 @@ USER_AGENT = (
 CONSUMPTION_PATH = "Verbrauch?typ=vergleich-zr"
 
 VALUE_RE = re.compile(
-    r"<title>(\d\d)\.(\d\d)\.(\d{4}) (\d\d):(\d\d)\s*<br>\s*([\d.,]+) kWh"
-    r"(?:\s*<br>\s*[\d.,]+ kW)?(?:\s*<br>\s*Status: ([^<]*))?\s*</title>"
+    r"(\d\d)\.(\d\d)\.(\d{4}) (\d\d):(\d\d)(?:(?!</title>|\d\d\.\d\d\.\d{4})[^\d])*?([\d.]*\d,\d+|\d+)\s*kWh",
+    re.S,
 )
 TITLE_RE = re.compile(r"<title>([^<]{0,120})</title>", re.S)
 
@@ -252,15 +252,22 @@ def page_summary(html: str) -> str:
     )
 
 
+def parse_all_values(html: str) -> dict[date, list[tuple[int, int, float]]]:
+    """Return {day: [(hour, minute, kWh)]} for all days shown on the page."""
+    result: dict[date, dict[tuple[int, int], float]] = {}
+    for m in VALUE_RE.finditer(html):
+        dd, mm, yyyy, hh, mi, kwh = m.groups()
+        try:
+            day = date(int(yyyy), int(mm), int(dd))
+        except ValueError:
+            continue
+        result.setdefault(day, {})[(int(hh), int(mi))] = float(kwh.replace(".", "").replace(",", "."))
+    return {d: [(h, mi, v) for (h, mi), v in sorted(x.items())] for d, x in result.items()}
+
+
 def parse_values(html: str, day: date) -> list[tuple[int, int, float]]:
     """Return [(hour, minute, kWh)] for the given day."""
-    values = []
-    for m in VALUE_RE.finditer(html):
-        dd, mm, yyyy, hh, mi, kwh, _status = m.groups()
-        if (int(yyyy), int(mm), int(dd)) != (day.year, day.month, day.day):
-            continue
-        values.append((int(hh), int(mi), float(kwh.replace(".", "").replace(",", "."))))
-    return values
+    return parse_all_values(html).get(day, [])
 
 
 class KngClient:
@@ -273,6 +280,7 @@ class KngClient:
         self._html = ""
         self._url = BASE_URL
         self.trace: list[str] = []
+        self.last_page = ""
 
     # ---------------------------------------------------------------- http
     async def _request(self, method: str, url: str, step: str, **kwargs: Any) -> str:
@@ -608,4 +616,22 @@ class KngClient:
                 raise KngError(f"Tag {day:%d.%m.%Y}", f"{name}={wanted[name]} nicht wählbar")
             changes = {name: wanted[name]}
             await self._postback(name, changes, f"Tag {day:%d.%m.%Y} wählen")
+        self.last_page = self._html
         return parse_values(self._html, day)
+
+    def page_info(self) -> str:
+        """Non-personal description of the current measurement page."""
+        form = find_form(self._html, "frmSM")
+        days = sorted(parse_all_values(self._html))
+        sel = ""
+        if form is not None:
+            sel = "ZR1={}.{}.{} ZR2={}.{}.{} Gerät={} Zeitraum={}".format(
+                form.fields.get("ddZR1Tag"), form.fields.get("ddZR1Monat"), form.fields.get("ddZR1Jahr"),
+                form.fields.get("ddZR2Tag"), form.fields.get("ddZR2Monat"), form.fields.get("ddZR2Jahr"),
+                (form.fields.get("ddDevices") or "?").split("|")[5:6], form.fields.get("ddPeriodCompare"),
+            )
+        return (
+            f"{sel}; Tage mit Werten: {', '.join(f'{d:%d.%m.}' for d in days) or 'keine'}; "
+            f"<title>={self._html.count('<title>')}, kWh={self._html.count('kWh')}, "
+            f"svg={self._html.count('<svg')}; {page_summary(self._html)}"
+        )
