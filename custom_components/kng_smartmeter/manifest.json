@@ -1,0 +1,12 @@
+{
+  "domain": "kng_smartmeter",
+  "name": "KNG Smart Meter (Kärnten Netz)",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["recorder"],
+  "documentation": "https://github.com/nacgul90/kng-smartmeter",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/nacgul90/kng-smartmeter/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}

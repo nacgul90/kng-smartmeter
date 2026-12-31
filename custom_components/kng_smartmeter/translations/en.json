@@ -1,0 +1,25 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "KNG Mein Portal",
+        "description": "Anmeldedaten von services.kaerntennetz.at. Letzte Meldung: {detail}",
+        "data": { "email": "E-Mail-Adresse", "password": "Kennwort" }
+      },
+      "reauth_confirm": {
+        "title": "KNG Mein Portal",
+        "description": "Bitte das Kennwort neu eingeben. Letzte Meldung: {detail}",
+        "data": { "password": "Kennwort" }
+      }
+    },
+    "error": {
+      "invalid_auth": "E-Mail oder Kennwort falsch.",
+      "cannot_connect": "Anmeldung nicht geklappt. Details stehen oben unter „Letzte Meldung“.",
+      "unknown": "Unerwarteter Fehler. Details stehen oben unter „Letzte Meldung“."
+    },
+    "abort": {
+      "already_configured": "Dieses Konto ist schon eingerichtet.",
+      "reauth_successful": "Kennwort aktualisiert."
+    }
+  }
+}

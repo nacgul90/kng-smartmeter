@@ -1,0 +1,485 @@
+"""Small client for the KNG "Mein Portal" (services.kaerntennetz.at).
+
+The portal is an ASP.NET WebForms site. Login is done in two steps:
+the e-mail address is posted to the portal, which redirects to a
+Microsoft Entra sign-in page where the password is entered. After
+signing in, the consumption page renders the quarter-hour values of
+one day as SVG <title> elements, which are parsed here.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from datetime import date
+from html import unescape
+from html.parser import HTMLParser
+import json
+import logging
+import re
+from typing import Any
+from urllib.parse import urljoin, urlsplit
+
+import aiohttp
+
+from .const import BASE_URL
+
+_LOGGER = logging.getLogger(__name__)
+
+USER_AGENT = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/18.5 Mobile/15E148 Safari/604.1"
+)
+CONSUMPTION_PATH = "Verbrauch?typ=vergleich-zr"
+
+VALUE_RE = re.compile(
+    r"<title>(\d\d)\.(\d\d)\.(\d{4}) (\d\d):(\d\d)\s*<br>\s*([\d.,]+) kWh"
+    r"(?:\s*<br>\s*[\d.,]+ kW)?(?:\s*<br>\s*Status: ([^<]*))?\s*</title>"
+)
+TITLE_RE = re.compile(r"<title>([^<]{0,120})</title>", re.S)
+
+
+class KngError(Exception):
+    """Generic error talking to the portal."""
+
+    def __init__(self, step: str, detail: str = "") -> None:
+        super().__init__(f"{step}: {detail}" if detail else step)
+        self.step = step
+        self.detail = detail
+
+
+class KngAuthError(KngError):
+    """Wrong e-mail or password."""
+
+
+@dataclass
+class Form:
+    """A parsed HTML form."""
+
+    action: str = ""
+    method: str = "get"
+    fields: dict[str, str] = field(default_factory=dict)
+    options: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
+
+
+class _FormParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.forms: list[tuple[dict[str, str], Form]] = []
+        self._form: Form | None = None
+        self._select: str | None = None
+        self._select_first: str | None = None
+        self._select_has_selected = False
+        self._option: dict[str, str] | None = None
+        self._option_text = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        a = {k: (v or "") for k, v in attrs}
+        if tag == "form":
+            self._form = Form(action=a.get("action", ""), method=a.get("method", "get").lower())
+            self.forms.append((a, self._form))
+            return
+        form = self._form
+        if form is None:
+            return
+        if tag == "input":
+            name = a.get("name")
+            if not name:
+                return
+            typ = a.get("type", "text").lower()
+            if typ in ("checkbox", "radio"):
+                if "checked" in a:
+                    form.fields[name] = a.get("value", "on")
+            elif typ not in ("submit", "button", "image", "file"):
+                form.fields[name] = a.get("value", "")
+        elif tag == "textarea" and a.get("name"):
+            form.fields[a["name"]] = ""
+        elif tag == "select" and a.get("name"):
+            self._select = a["name"]
+            self._select_first = None
+            self._select_has_selected = False
+            form.options[self._select] = []
+        elif tag == "option" and self._select:
+            self._option = a
+            self._option_text = ""
+
+    def handle_data(self, data: str) -> None:
+        if self._option is not None:
+            self._option_text += data
+
+    def handle_endtag(self, tag: str) -> None:
+        form = self._form
+        if tag == "option" and self._option is not None and self._select and form:
+            value = self._option.get("value", self._option_text.strip())
+            form.options[self._select].append((value, self._option_text.strip()))
+            if self._select_first is None:
+                self._select_first = value
+            if "selected" in self._option:
+                form.fields[self._select] = value
+                self._select_has_selected = True
+            self._option = None
+        elif tag == "select" and self._select and form:
+            if not self._select_has_selected and self._select_first is not None:
+                form.fields[self._select] = self._select_first
+            self._select = None
+        elif tag == "form":
+            self._form = None
+
+
+def parse_forms(html: str) -> list[tuple[dict[str, str], Form]]:
+    parser = _FormParser()
+    parser.feed(html)
+    return parser.forms
+
+
+def find_form(html: str, form_id: str | None = None) -> Form | None:
+    for attrs, form in parse_forms(html):
+        if form_id is None or form_id in (attrs.get("id"), attrs.get("name")):
+            return form
+    return None
+
+
+def page_title(html: str) -> str:
+    m = TITLE_RE.search(html)
+    return unescape(m.group(1)).strip() if m else "?"
+
+
+def short_url(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.netloc}{parts.path}"
+
+
+def parse_ms_config(html: str) -> dict[str, Any] | None:
+    """Return the $Config object of a Microsoft sign-in page."""
+    idx = html.find("$Config=")
+    if idx < 0:
+        return None
+    try:
+        cfg, _ = json.JSONDecoder().raw_decode(html[idx + len("$Config=") :])
+    except ValueError:
+        return None
+    return cfg if isinstance(cfg, dict) else None
+
+
+def parse_b2c_settings(html: str) -> dict[str, Any] | None:
+    """Return the SETTINGS object of an Azure AD B2C page."""
+    m = re.search(r"var SETTINGS\s*=\s*", html)
+    if not m:
+        return None
+    try:
+        cfg, _ = json.JSONDecoder().raw_decode(html[m.end() :])
+    except ValueError:
+        return None
+    return cfg if isinstance(cfg, dict) else None
+
+
+@dataclass
+class Anlage:
+    """One metering point in the portal."""
+
+    index: str  # carousel id, e.g. "vk0"
+    name: str  # address shown in the portal
+    zaehlpunkt: str = ""
+
+
+def parse_anlagen(html: str) -> list[Anlage]:
+    result = []
+    for m in re.finditer(
+        r'<div id="(vk\d+)" onclick="selVK\(this\)"[^>]*>(.*?)</div></div></div></div>',
+        html,
+        re.S,
+    ):
+        text = m.group(2)
+        small = re.search(r'class="text-small">(.*?)(?:</div>|$)', text, re.S)
+        name = ""
+        if small:
+            name = re.split(r"<br\s*/?>", small.group(1))[0]
+            name = re.sub(r"<[^>]+>", " ", name)
+            name = re.sub(r"\s+", " ", unescape(name)).strip()
+        result.append(Anlage(index=m.group(1), name=name or m.group(1)))
+    return result
+
+
+def parse_values(html: str, day: date) -> list[tuple[int, int, float]]:
+    """Return [(hour, minute, kWh)] for the given day."""
+    values = []
+    for m in VALUE_RE.finditer(html):
+        dd, mm, yyyy, hh, mi, kwh, _status = m.groups()
+        if (int(yyyy), int(mm), int(dd)) != (day.year, day.month, day.day):
+            continue
+        values.append((int(hh), int(mi), float(kwh.replace(".", "").replace(",", "."))))
+    return values
+
+
+class KngClient:
+    """Client for one portal account."""
+
+    def __init__(self, session: aiohttp.ClientSession, email: str, password: str) -> None:
+        self._session = session
+        self._email = email
+        self._password = password
+        self._html = ""
+        self._url = BASE_URL
+        self.trace: list[str] = []
+
+    # ---------------------------------------------------------------- http
+    async def _request(self, method: str, url: str, step: str, **kwargs: Any) -> str:
+        headers = kwargs.pop("headers", {})
+        headers.setdefault("User-Agent", USER_AGENT)
+        headers.setdefault("Accept-Language", "de-AT,de;q=0.9")
+        try:
+            async with self._session.request(
+                method,
+                url,
+                headers=headers,
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=60),
+                **kwargs,
+            ) as resp:
+                text = await resp.text(errors="replace")
+                self._url = str(resp.url)
+                self.trace.append(f"{step}: {resp.status} {short_url(self._url)}")
+                _LOGGER.debug("%s -> %s %s", step, resp.status, self._url)
+                if resp.status >= 400:
+                    raise KngError(
+                        step, f"HTTP {resp.status} bei {short_url(self._url)} ({page_title(text)})"
+                    )
+                self._html = text
+                return text
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            raise KngError(step, f"Verbindungsfehler: {err}") from err
+
+    async def _post_form(self, form: Form, data: dict[str, str], step: str) -> str:
+        url = urljoin(self._url, unescape(form.action)) if form.action else self._url
+        return await self._request("POST", url, step, data=data)
+
+    # --------------------------------------------------------------- login
+    @property
+    def _logged_in(self) -> bool:
+        host = urlsplit(self._url).netloc
+        return host == urlsplit(BASE_URL).netloc and "Logout.aspx" in self._html
+
+    async def login(self) -> None:
+        self.trace = []
+        await self._request("GET", BASE_URL, "Startseite")
+        if self._logged_in:
+            return
+        form = find_form(self._html, "frmLogin")
+        if form is None or "txtLogin" not in form.fields:
+            raise KngError("Startseite", f"Anmeldeformular nicht gefunden ({page_title(self._html)})")
+        data = dict(form.fields)
+        data["txtLogin"] = self._email
+        data["__EVENTTARGET"] = "btLoginEntra"
+        data["__EVENTARGUMENT"] = ""
+        await self._post_form(form, data, "E-Mail senden")
+
+        password_sent = False
+        for step in range(12):
+            if self._logged_in:
+                return
+            html = self._html
+            cfg = parse_ms_config(html)
+            if cfg is not None:
+                password_sent = await self._handle_ms_page(cfg, password_sent, step)
+                continue
+            settings = parse_b2c_settings(html)
+            if settings is not None:
+                await self._handle_b2c_page(settings)
+                password_sent = True
+                continue
+            if await self._auto_submit_form():
+                continue
+            raise KngError(
+                "Anmeldung",
+                f"Unbekannte Seite {short_url(self._url)} ({page_title(html)})",
+            )
+        raise KngError("Anmeldung", f"Zu viele Schritte, zuletzt {short_url(self._url)}")
+
+    async def _auto_submit_form(self) -> bool:
+        """Submit the hidden form_post page that carries the sign-in result."""
+        for attrs, form in parse_forms(self._html):
+            keys = set(form.fields)
+            if keys & {"code", "id_token", "SAMLResponse", "wresult"} or attrs.get("name") == "hiddenform":
+                await self._post_form(form, dict(form.fields), "Rückgabe an Portal")
+                return True
+        return False
+
+    async def _handle_ms_page(self, cfg: dict[str, Any], password_sent: bool, step: int) -> bool:
+        pgid = str(cfg.get("pgid") or "")
+        err_code = cfg.get("sErrorCode") or cfg.get("iErrorCode") or ""
+        err_txt = cfg.get("sErrTxt") or ""
+        if password_sent and pgid in ("ConvergedSignIn", "ConvergedSignInPassword", ""):
+            if str(err_code) in ("50126", "50034", "50053", "50055", "50057") or err_txt:
+                raise KngAuthError("Kennwort", f"Microsoft meldet: {err_txt or err_code}")
+        if pgid in ("ConvergedError", "ConvergedTFA", "ConvergedProofUpRedirect"):
+            raise KngError(
+                "Microsoft",
+                f"Seite {pgid} {err_code} {err_txt}".strip(),
+            )
+        url_post = cfg.get("urlPost")
+        if not url_post:
+            # Some pages only redirect via JavaScript.
+            redirect = cfg.get("urlRedirect") or cfg.get("urlTenantedEndpointFormat")
+            if redirect and step < 11:
+                await self._request("GET", urljoin(self._url, redirect), "Microsoft Weiterleitung")
+                return password_sent
+            raise KngError("Microsoft", f"Seite {pgid or '?'} ohne Ziel ({page_title(self._html)})")
+        url_post = urljoin(self._url, url_post)
+        common = {
+            "ctx": cfg.get("sCtx", ""),
+            "flowToken": cfg.get("sFT", ""),
+            "canary": cfg.get("canary", ""),
+            "hpgrequestid": cfg.get("sessionId", ""),
+            "i19": "1000",
+        }
+        if pgid == "KmsiInterrupt" or "kmsi" in url_post.lower():
+            data = {**common, "LoginOptions": "1", "type": "28"}
+            await self._request("POST", url_post, "Angemeldet bleiben", data=data)
+            return password_sent
+        if password_sent and not err_code and not err_txt and pgid not in (
+            "ConvergedSignIn",
+            "ConvergedSignInPassword",
+        ):
+            # An unknown interrupt page: try to continue it once.
+            await self._request("POST", url_post, f"Microsoft {pgid}", data=common)
+            return password_sent
+        if password_sent:
+            raise KngAuthError("Kennwort", f"Anmeldung abgelehnt ({pgid} {err_code})")
+        data = {
+            **common,
+            "i13": "0",
+            "login": self._email,
+            "loginfmt": self._email,
+            "type": "11",
+            "LoginOptions": "3",
+            "lrt": "",
+            "lrtPartition": "",
+            "hisRegion": "",
+            "hisScaleUnit": "",
+            "passwd": self._password,
+            "ps": "2",
+            "psRNGCDefaultType": "",
+            "psRNGCEntropy": "",
+            "psRNGCSLK": "",
+            "PPSX": "",
+            "NewUser": "1",
+            "FoundMSAs": "",
+            "fspost": "0",
+            "i21": "0",
+            "CookieDisclosure": "0",
+            "IsFidoSupported": "0",
+            "isSignupPost": "0",
+            "DfpArtifact": "",
+        }
+        await self._request("POST", url_post, "Kennwort senden", data=data)
+        return True
+
+    async def _handle_b2c_page(self, settings: dict[str, Any]) -> None:
+        hosts = settings.get("hosts", {})
+        tenant = hosts.get("tenant", "")
+        policy = hosts.get("policy", "")
+        trans_id = settings.get("transId", "")
+        csrf = settings.get("csrf", "")
+        api = settings.get("api", "CombinedSigninAndSignup")
+        parts = urlsplit(self._url)
+        root = f"{parts.scheme}://{parts.netloc}{tenant}"
+        headers = {"X-CSRF-TOKEN": csrf, "X-Requested-With": "XMLHttpRequest"}
+        data = {
+            "request_type": "RESPONSE",
+            "signInName": self._email,
+            "email": self._email,
+            "logonIdentifier": self._email,
+            "password": self._password,
+        }
+        text = await self._request(
+            "POST",
+            f"{root}/SelfAsserted?tx={trans_id}&p={policy}",
+            "Kennwort senden",
+            data=data,
+            headers=headers,
+        )
+        try:
+            status = json.loads(text)
+        except ValueError:
+            status = {}
+        if str(status.get("status")) != "200":
+            raise KngAuthError("Kennwort", f"Anmeldung abgelehnt: {status.get('message', text[:80])}")
+        await self._request(
+            "GET",
+            f"{root}/api/{api}/confirmed?rememberMe=false&csrf_token={csrf}&tx={trans_id}&p={policy}",
+            "Anmeldung bestätigen",
+        )
+
+    # ---------------------------------------------------------------- data
+    async def open_consumption(self) -> list[Anlage]:
+        await self._request("GET", urljoin(BASE_URL, CONSUMPTION_PATH), "Messwerte öffnen")
+        if not self._logged_in:
+            raise KngError("Messwerte öffnen", f"Nicht angemeldet ({page_title(self._html)})")
+        return parse_anlagen(self._html)
+
+    async def _postback(self, target: str, changes: dict[str, str], step: str) -> None:
+        form = find_form(self._html, "frmSM")
+        if form is None:
+            raise KngError(step, f"Formular nicht gefunden ({page_title(self._html)})")
+        data = dict(form.fields)
+        data.update(changes)
+        data["__EVENTTARGET"] = target
+        data["__EVENTARGUMENT"] = ""
+        await self._post_form(form, data, step)
+
+    def _form(self) -> Form:
+        form = find_form(self._html, "frmSM")
+        if form is None:
+            raise KngError("Messwerte", f"Formular nicht gefunden ({page_title(self._html)})")
+        return form
+
+    async def select_anlage(self, anlage: Anlage) -> None:
+        selected = re.search(
+            r'<div id="(vk\d+)" onclick="selVK\(this\)" class="[^"]*\bselected\b', self._html
+        )
+        if not selected or selected.group(1) != anlage.index:
+            await self._postback(
+                "btVKSelect", {"hfVKSelIndex": anlage.index}, f"Anlage {anlage.name} wählen"
+            )
+            if "Verbrauch" not in urlsplit(self._url).path:
+                await self._request("GET", urljoin(BASE_URL, CONSUMPTION_PATH), "Messwerte öffnen")
+        form = self._form()
+        # Remember the meter point name.
+        for value, text in form.options.get("ddAnlagen", []):
+            if value == form.fields.get("ddAnlagen"):
+                anlage.zaehlpunkt = value.split("|")[0]
+        # Quarter-hour device, day period, original granularity.
+        devices = form.options.get("ddDevices", [])
+        qh = next((v for v, t in devices if "Viertelstunde" in t), None)
+        if qh and form.fields.get("ddDevices") != qh:
+            await self._postback("ddDevices", {"ddDevices": qh}, "Viertelstundenwerte wählen")
+            form = self._form()
+        if form.fields.get("ddPeriodCompare") != "Zeitraum: Tag":
+            await self._postback(
+                "ddPeriodCompare", {"ddPeriodCompare": "Zeitraum: Tag"}, "Zeitraum Tag wählen"
+            )
+            form = self._form()
+        if form.fields.get("GRPpGranularity") != "rbGranularityOriginal":
+            await self._postback(
+                "rbGranularityOriginal",
+                {"GRPpGranularity": "rbGranularityOriginal"},
+                "¼-Stundenwerte wählen",
+            )
+
+    async def fetch_day(self, day: date) -> list[tuple[int, int, float]]:
+        """Show the given day in the first comparison slot and parse it."""
+        wanted = {
+            "ddZR1Jahr": f"{day.year}",
+            "ddZR1Monat": f"{day.month:02d}",
+            "ddZR1Tag": f"{day.day:02d}",
+        }
+        for name in ("ddZR1Jahr", "ddZR1Monat", "ddZR1Tag"):
+            form = self._form()
+            if form.fields.get(name) == wanted[name]:
+                continue
+            values = [v for v, _ in form.options.get(name, [])]
+            if wanted[name] not in values:
+                raise KngError(f"Tag {day:%d.%m.%Y}", f"{name}={wanted[name]} nicht wählbar")
+            changes = {name: wanted[name]}
+            await self._postback(name, changes, f"Tag {day:%d.%m.%Y} wählen")
+        return parse_values(self._html, day)
