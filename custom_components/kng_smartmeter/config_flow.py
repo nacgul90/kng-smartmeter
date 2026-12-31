@@ -11,7 +11,6 @@ import voluptuous as vol
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD
-from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
 from .api import KngAuthError, KngClient, KngError
 from .const import DOMAIN
@@ -27,9 +26,7 @@ class KngConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
     async def _test(self, email: str, password: str) -> tuple[dict[str, str], str]:
-        session = async_create_clientsession(
-            self.hass, cookie_jar=aiohttp.CookieJar(), auto_cleanup=False
-        )
+        session = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar())
         client = KngClient(session, email, password)
         try:
             await client.login()

@@ -29,7 +29,6 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, UnitOfEnergy
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
-from homeassistant.helpers.aiohttp_client import async_create_clientsession
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util.unit_conversion import EnergyConverter
@@ -80,9 +79,7 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
         self._store: Store[dict[str, Any]] = Store(hass, 1, f"{DOMAIN}.{entry.entry_id}")
 
     async def _async_update_data(self) -> dict[str, AnlageData]:
-        session = async_create_clientsession(
-            self.hass, cookie_jar=aiohttp.CookieJar(), auto_cleanup=False
-        )
+        session = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar())
         client = KngClient(
             session,
             self.config_entry.data[CONF_EMAIL],
@@ -111,8 +108,7 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
         finally:
             await session.close()
         notify_dismiss(self.hass, NOTIFICATION_ID)
-        if self.debug_file:
-            self._clear_debug()
+        self._clear_debug()
         await self._async_store(result)
         return result
 
