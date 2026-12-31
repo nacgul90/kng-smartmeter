@@ -309,7 +309,13 @@ class KngClient:
     @property
     def _logged_in(self) -> bool:
         host = urlsplit(self._url).netloc
-        return host == urlsplit(BASE_URL).netloc and "Logout.aspx" in self._html
+        html = self._html
+        return (
+            host == urlsplit(BASE_URL).netloc
+            and 'name="txtLogin"' not in html
+            and re.search(r'href=["\']?Logout\.aspx', html) is not None
+            and "/Login" not in urlsplit(self._url).path
+        )
 
     async def login(self) -> None:
         self.trace = []
@@ -318,7 +324,7 @@ class KngClient:
             return
         form = find_form(self._html, "frmLogin")
         if form is None or "txtLogin" not in form.fields:
-            raise KngError("Startseite", f"Anmeldeformular nicht gefunden ({page_title(self._html)})")
+            raise KngError("Startseite", f"Anmeldeformular nicht gefunden: {page_summary(self._html)}")
         data = dict(form.fields)
         data["txtLogin"] = self._email
         data["__EVENTTARGET"] = "btLoginEntra"
@@ -341,9 +347,11 @@ class KngClient:
                 continue
             if await self._auto_submit_form():
                 continue
+            if urlsplit(self._url).netloc == urlsplit(BASE_URL).netloc and 'name="txtLogin"' in html:
+                raise KngError("Anmeldung", f"Wieder auf der KNG-Anmeldeseite: {page_summary(html)}")
             raise KngError(
                 "Anmeldung",
-                f"Unbekannte Seite {short_url(self._url)} ({page_title(html)})",
+                f"Unbekannte Seite {short_url(self._url)}: {page_summary(html)}",
             )
         raise KngError("Anmeldung", f"Zu viele Schritte, zuletzt {short_url(self._url)}")
 
@@ -360,6 +368,9 @@ class KngClient:
         pgid = str(cfg.get("pgid") or "")
         err_code = cfg.get("sErrorCode") or cfg.get("iErrorCode") or ""
         err_txt = cfg.get("sErrTxt") or ""
+        self.trace.append(
+            f"Microsoft-Seite {pgid or '?'} (Fehler {err_code or '-'}, Ziel {'ja' if cfg.get('urlPost') else 'nein'})"
+        )
         if password_sent and pgid in ("ConvergedSignIn", "ConvergedSignInPassword", ""):
             if str(err_code) in ("50126", "50034", "50053", "50055", "50057") or err_txt:
                 raise KngAuthError("Kennwort", f"Microsoft meldet: {err_txt or err_code}")
