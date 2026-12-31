@@ -11,7 +11,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import KngConfigEntry
 from .const import DOMAIN
-from .coordinator import KngCoordinator, statistic_id
+from .coordinator import KngCoordinator, power_statistic_id, statistic_id
 
 
 async def async_setup_entry(
@@ -92,6 +92,14 @@ class KngMaxPowerSensor(_Base):
     @property
     def native_value(self):
         return self._data.last_day_max_kw
+
+    @property
+    def extra_state_attributes(self):
+        zeit = self._data.last_day_max_time
+        return {
+            "zeit": zeit.isoformat() if zeit else None,
+            "statistik": power_statistic_id(self._key),
+        }
 
 
 class KngDateSensor(_Base):

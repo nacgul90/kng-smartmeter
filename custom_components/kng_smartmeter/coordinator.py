@@ -26,12 +26,12 @@ from homeassistant.components.recorder.statistics import (
     get_last_statistics,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, UnitOfEnergy
+from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, UnitOfEnergy, UnitOfPower
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
-from homeassistant.util.unit_conversion import EnergyConverter
+from homeassistant.util.unit_conversion import EnergyConverter, PowerConverter
 
 from .api import KngAuthError, KngClient, KngError, parse_all_values
 from .const import DOMAIN, INITIAL_DAYS, TIMEZONE, UPDATE_HOURS
@@ -50,6 +50,7 @@ class AnlageData:
     last_day: date | None = None
     last_day_kwh: float | None = None
     last_day_max_kw: float | None = None
+    last_day_max_time: datetime | None = None
 
 
 def anlage_key(name: str, index: str) -> str:
@@ -59,6 +60,10 @@ def anlage_key(name: str, index: str) -> str:
 
 def statistic_id(key: str) -> str:
     return f"{DOMAIN}:verbrauch_{key}"
+
+
+def power_statistic_id(key: str) -> str:
+    return f"{DOMAIN}:leistung_{key}"
 
 
 class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
@@ -160,6 +165,11 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                     last_day=date.fromisoformat(x["last_day"]) if x.get("last_day") else None,
                     last_day_kwh=x.get("last_day_kwh"),
                     last_day_max_kw=x.get("last_day_max_kw"),
+                    last_day_max_time=(
+                        datetime.fromisoformat(x["last_day_max_time"])
+                        if x.get("last_day_max_time")
+                        else None
+                    ),
                 )
             except (KeyError, ValueError):
                 continue
@@ -173,6 +183,9 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                     "last_day": v.last_day.isoformat() if v.last_day else None,
                     "last_day_kwh": v.last_day_kwh,
                     "last_day_max_kw": v.last_day_max_kw,
+                    "last_day_max_time": (
+                        v.last_day_max_time.isoformat() if v.last_day_max_time else None
+                    ),
                 }
                 for k, v in data.items()
             }
@@ -181,8 +194,10 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
     async def _fetch(self, client: KngClient) -> dict[str, AnlageData]:
         yesterday = datetime.now(TZ).date() - timedelta(days=1)
         if self.data and all(v.last_day == yesterday for v in self.data.values()):
-            # Everything up to yesterday is there: no login needed.
-            return self.data
+            # Everything up to yesterday is there: no login needed, unless the
+            # power statistics (new in 0.2.0) still have to be filled.
+            if all([await self._last_stat(power_statistic_id(k), "max") for k in self.data]):
+                return self.data
         await client.login()
         anlagen = await client.open_consumption()
         if not anlagen:
@@ -199,13 +214,23 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                 get_last_statistics, self.hass, 1, stat_id, True, {"sum"}
             )
             rows = last.get(stat_id) or []
+            start_day = yesterday - timedelta(days=INITIAL_DAYS - 1)
             if rows:
                 last_start = datetime.fromtimestamp(rows[0]["start"], TZ)
                 total = float(rows[0].get("sum") or 0.0)
                 first_day = last_start.date() + timedelta(days=1)
             else:
                 total = 0.0
-                first_day = yesterday - timedelta(days=INITIAL_DAYS - 1)
+                first_day = start_day
+            power_id = power_statistic_id(key)
+            prow = await self._last_stat(power_id, "max")
+            if prow:
+                power_last = prow["start"]
+                first_day = min(first_day, datetime.fromtimestamp(power_last, TZ).date() + timedelta(days=1))
+            else:
+                power_last = 0.0
+                # Power is new: fill it for the same days as the energy.
+                first_day = min(first_day, start_day)
             if first_day > yesterday and data.last_day is not None:
                 continue
             await client.select_anlage(anlage)
@@ -218,7 +243,8 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
             gesehen.add(zp)
             day = min(first_day, yesterday)
             stats: list[StatisticData] = []
-            gefunden: dict[date, list[tuple[int, int, float]]] = {}
+            pstats: list[StatisticData] = []
+            gefunden: dict[date, list[tuple[int, int, float, float | None]]] = {}
             amtlich: dict[date, tuple[float | None, float] | None] = {}
             leer: list[date] = []
             while day <= yesterday:
@@ -253,24 +279,41 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                 peak_kw = None
                 off = amtlich.get(day)
                 roh = sum(v[2] for v in values)
+                faktor = 1.0
                 if off and roh > 0:
                     faktor = off[1] / roh
-                    values = [(h, mi, v * faktor) for h, mi, v in values]
                     peak_kw = off[0]
                 hourly: dict[datetime, float] = {}
-                for hour, minute, kwh in values:
+                kw_hour: dict[datetime, list[float]] = {}
+                peak: tuple[float, datetime] | None = None
+                for hour, minute, kwh, kw in values:
                     start = datetime(day.year, day.month, day.day, hour, tzinfo=TZ)
-                    hourly[start] = hourly.get(start, 0.0) + kwh
+                    hourly[start] = hourly.get(start, 0.0) + kwh * faktor
+                    # Power of this quarter hour as the portal shows it.
+                    p = kw if kw is not None else kwh * 4
+                    kw_hour.setdefault(start, []).append(p)
+                    if peak is None or p > peak[0]:
+                        peak = (p, datetime(day.year, day.month, day.day, hour, minute, tzinfo=TZ))
                 for start in sorted(hourly):
-                    if rows and start.timestamp() <= rows[0]["start"]:
-                        continue
-                    total += hourly[start]
-                    stats.append(
-                        StatisticData(start=start, state=round(hourly[start], 3), sum=round(total, 3))
-                    )
+                    if not rows or start.timestamp() > rows[0]["start"]:
+                        total += hourly[start]
+                        stats.append(
+                            StatisticData(start=start, state=round(hourly[start], 3), sum=round(total, 3))
+                        )
+                    if start.timestamp() > power_last:
+                        # Mean = energy of the hour; max/min = highest/lowest quarter hour.
+                        pstats.append(
+                            StatisticData(
+                                start=start,
+                                mean=round(hourly[start], 3),
+                                min=round(min(kw_hour[start]), 3),
+                                max=round(max(kw_hour[start]), 3),
+                            )
+                        )
                 data.last_day = day
                 data.last_day_kwh = round(off[1] if off and roh > 0 else roh, 2)
-                data.last_day_max_kw = round(peak_kw or max(v[2] for v in values) * 4, 2)
+                data.last_day_max_kw = round(peak_kw or (peak[0] if peak else 0), 2)
+                data.last_day_max_time = peak[1] if peak else None
                 day += timedelta(days=1)
             if data.last_day is None and leer:
                 self._save_debug(client.last_page or "")
@@ -292,5 +335,26 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                     ),
                     stats,
                 )
+            if pstats:
+                async_add_external_statistics(
+                    self.hass,
+                    StatisticMetaData(
+                        mean_type=StatisticMeanType.ARITHMETIC,
+                        has_sum=False,
+                        name=f"KNG Leistung {anlage.name}",
+                        source=DOMAIN,
+                        statistic_id=power_id,
+                        unit_class=PowerConverter.UNIT_CLASS,
+                        unit_of_measurement=UnitOfPower.KILO_WATT,
+                    ),
+                    pstats,
+                )
         return result
+
+    async def _last_stat(self, stat_id: str, kind: str) -> dict[str, Any] | None:
+        last = await get_instance(self.hass).async_add_executor_job(
+            get_last_statistics, self.hass, 1, stat_id, True, {kind}
+        )
+        rows = last.get(stat_id) or []
+        return rows[0] if rows else None
 

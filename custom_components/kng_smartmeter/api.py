@@ -35,7 +35,10 @@ CONSUMPTION_PATH = "Verbrauch?typ=vergleich-zr"
 TITLE_BLOCK_RE = re.compile(r"<title>(.*?)</title>", re.S | re.I)
 POINT_RE = re.compile(
     r"(\d{1,2})\.(\d{1,2})\.(\d{4})\s+(\d{1,2}):(\d{2})\D*?(\d+(?:\.\d{3})*(?:,\d+)?)\s*kWh"
+    r"(?:\D*?(\d+(?:\.\d{3})*(?:,\d+)?)\s*kW\b)?"
 )
+# One quarter hour: (hour, minute, kWh, kW or None)
+Point = tuple[int, int, float, "float | None"]
 # Kept for page_summary: counts entries that look like measured values
 VALUE_RE = re.compile(r"\d\d\.\d\d\.\d{4} \d\d:\d\d")
 SUMMARY_RE = re.compile(
@@ -272,20 +275,20 @@ def page_summary(html: str) -> str:
     )
 
 
-def parse_all_values(html: str) -> dict[date, list[tuple[int, int, float]]]:
-    """Return {day: [(hour, minute, kWh)]} for all days shown on the page."""
-    result: dict[date, dict[tuple[int, int], float]] = {}
+def parse_all_values(html: str) -> dict[date, list[Point]]:
+    """Return {day: [(hour, minute, kWh, kW)]} for all days shown on the page."""
+    result: dict[date, dict[tuple[int, int], tuple[float, float | None]]] = {}
     for block in TITLE_BLOCK_RE.findall(html):
         m = POINT_RE.search(_plain(block))
         if not m:
             continue
-        dd, mm, yyyy, hh, mi, kwh = m.groups()
+        dd, mm, yyyy, hh, mi, kwh, kw = m.groups()
         try:
             day = date(int(yyyy), int(mm), int(dd))
         except ValueError:
             continue
-        result.setdefault(day, {})[(int(hh), int(mi))] = _num(kwh)
-    return {d: [(h, mi, v) for (h, mi), v in sorted(x.items())] for d, x in result.items()}
+        result.setdefault(day, {})[(int(hh), int(mi))] = (_num(kwh), _num(kw) if kw else None)
+    return {d: [(h, mi, v, p) for (h, mi), (v, p) in sorted(x.items())] for d, x in result.items()}
 
 
 def parse_summaries(html: str) -> list[tuple[float | None, float]]:
@@ -293,8 +296,8 @@ def parse_summaries(html: str) -> list[tuple[float | None, float]]:
     return [(_num(kw) if kw else None, _num(total)) for kw, total in SUMMARY_RE.findall(html)]
 
 
-def parse_values(html: str, day: date) -> list[tuple[int, int, float]]:
-    """Return [(hour, minute, kWh)] for the given day."""
+def parse_values(html: str, day: date) -> list[Point]:
+    """Return [(hour, minute, kWh, kW)] for the given day."""
     return parse_all_values(html).get(day, [])
 
 
@@ -631,7 +634,7 @@ class KngClient:
                 "¼-Stundenwerte wählen",
             )
 
-    async def fetch_day(self, day: date) -> list[tuple[int, int, float]]:
+    async def fetch_day(self, day: date) -> list[Point]:
         """Show the given day in the first comparison slot and parse it."""
         wanted = {
             "ddZR1Jahr": f"{day.year}",
