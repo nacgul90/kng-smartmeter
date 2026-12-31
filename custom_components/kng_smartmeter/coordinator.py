@@ -96,8 +96,8 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                 f"**Schritt:** {err.step}\n\n**Details:** {err.detail}\n\n"
                 "**Verlauf:**\n" + "\n".join(f"- {t}" for t in client.trace[-12:])
                 + (
-                    f"\n\nDie zuletzt geladene Messwerte-Seite liegt zur Fehlersuche auf diesem "
-                    f"Home Assistant unter `{self.debug_file}`."
+                    "\n\nDie zuletzt geladene Messwerte-Seite ist zur Fehlersuche auf diesem "
+                    "Home Assistant gespeichert (nicht über das Netz abrufbar)."
                     if self.debug_file
                     else ""
                 ),
@@ -113,32 +113,38 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
         return result
 
     def _save_debug(self, html: str) -> None:
-        """Keep the last page locally (only on this Home Assistant) for troubleshooting."""
+        """Keep the last page on this Home Assistant (not web-served) for troubleshooting."""
         if not html:
             return
-        import secrets
         from pathlib import Path
 
-        folder = Path(self.hass.config.path("www"))
-        for old in folder.glob("kng_debug_*.html"):
-            old.unlink(missing_ok=True)
-        name = f"kng_debug_{secrets.token_hex(6)}.html"
-        self.debug_file = f"/local/{name}"
+        path = Path(self.hass.config.path(f"{DOMAIN}_debug.html"))
+        self.debug_file = str(path)
+        self.hass.async_add_executor_job(path.write_text, html, "utf-8")
 
-        def _write() -> None:
-            folder.mkdir(exist_ok=True)
-            (folder / name).write_text(html, encoding="utf-8")
+    def remove_old_debug_files(self) -> None:
+        """Delete pages that older versions left under /local."""
+        from pathlib import Path
 
-        self.hass.async_add_executor_job(_write)
+        www = Path(self.hass.config.path("www"))
+
+        def _clear() -> None:
+            for old in www.glob("kng_debug_*.html"):
+                old.unlink(missing_ok=True)
+
+        self.hass.async_add_executor_job(_clear)
 
     def _clear_debug(self) -> None:
         from pathlib import Path
 
-        folder = Path(self.hass.config.path("www"))
+        www = Path(self.hass.config.path("www"))
+        own = Path(self.hass.config.path(f"{DOMAIN}_debug.html"))
 
         def _clear() -> None:
-            for old in folder.glob("kng_debug_*.html"):
+            # Older versions put the page under /local (readable without login).
+            for old in www.glob("kng_debug_*.html"):
                 old.unlink(missing_ok=True)
+            own.unlink(missing_ok=True)
 
         self.debug_file = None
         self.hass.async_add_executor_job(_clear)
@@ -182,6 +188,7 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
         if not anlagen:
             raise KngError("Messwerte", "Keine Anlagen gefunden")
         result: dict[str, AnlageData] = {}
+        gesehen: set[str] = set()
         for anlage in anlagen:
             key = anlage_key(anlage.name, anlage.index)
             data = (self.data or {}).get(key) or AnlageData(key=key, name=anlage.name)
@@ -202,9 +209,17 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
             if first_day > yesterday and data.last_day is not None:
                 continue
             await client.select_anlage(anlage)
+            zp = anlage.zaehlpunkt
+            if zp and zp in gesehen:
+                raise KngError(
+                    f"Anlage {anlage.name}",
+                    "Der Wechsel zur nächsten Anlage hat nicht geklappt (gleicher Zählpunkt)",
+                )
+            gesehen.add(zp)
             day = min(first_day, yesterday)
             stats: list[StatisticData] = []
             gefunden: dict[date, list[tuple[int, int, float]]] = {}
+            amtlich: dict[date, tuple[float | None, float] | None] = {}
             leer: list[date] = []
             while day <= yesterday:
                 values = gefunden.get(day)
@@ -223,10 +238,25 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                     # The page also shows a second day: keep it for later.
                     for d, v in parse_all_values(client.last_page).items():
                         gefunden.setdefault(d, v)
+                        amtlich.setdefault(d, client.official_day(d))
+                    amtlich.setdefault(day, client.official_day(day))
                 if not values:
                     leer.append(day)
+                    if not gefunden and "kWh" in client.last_page:
+                        # The page has values but none could be read: stop here
+                        # instead of opening every day.
+                        break
                     day += timedelta(days=1)
                     continue
+                # The quarter-hour values are rounded to 0.01 kWh; scale them so the
+                # day matches the portal's own total ("Verbrauch").
+                peak_kw = None
+                off = amtlich.get(day)
+                roh = sum(v[2] for v in values)
+                if off and roh > 0:
+                    faktor = off[1] / roh
+                    values = [(h, mi, v * faktor) for h, mi, v in values]
+                    peak_kw = off[0]
                 hourly: dict[datetime, float] = {}
                 for hour, minute, kwh in values:
                     start = datetime(day.year, day.month, day.day, hour, tzinfo=TZ)
@@ -239,8 +269,8 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                         StatisticData(start=start, state=round(hourly[start], 3), sum=round(total, 3))
                     )
                 data.last_day = day
-                data.last_day_kwh = round(sum(v[2] for v in values), 2)
-                data.last_day_max_kw = round(max(v[2] for v in values) * 4, 2)
+                data.last_day_kwh = round(off[1] if off and roh > 0 else roh, 2)
+                data.last_day_max_kw = round(peak_kw or max(v[2] for v in values) * 4, 2)
                 day += timedelta(days=1)
             if data.last_day is None and leer:
                 self._save_debug(client.last_page or "")

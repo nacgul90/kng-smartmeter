@@ -21,6 +21,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: KngConfigEntry) -> bool:
     # setup (that would be retried quickly, each retry a new login at KNG);
     # errors are shown as a notification and the next try is in a few hours.
     await coordinator.async_load_stored()
+    coordinator.remove_old_debug_files()
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_create_background_task(

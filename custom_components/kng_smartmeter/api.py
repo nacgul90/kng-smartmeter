@@ -32,10 +32,30 @@ USER_AGENT = (
 )
 CONSUMPTION_PATH = "Verbrauch?typ=vergleich-zr"
 
-VALUE_RE = re.compile(
-    r"(\d\d)\.(\d\d)\.(\d{4}) (\d\d):(\d\d)(?:(?!</title>|\d\d\.\d\d\.\d{4})[^\d])*?([\d.]*\d,\d+|\d+)\s*kWh",
+TITLE_BLOCK_RE = re.compile(r"<title>(.*?)</title>", re.S | re.I)
+POINT_RE = re.compile(
+    r"(\d{1,2})\.(\d{1,2})\.(\d{4})\s+(\d{1,2}):(\d{2})\D*?(\d+(?:\.\d{3})*(?:,\d+)?)\s*kWh"
+)
+# Kept for page_summary: counts entries that look like measured values
+VALUE_RE = re.compile(r"\d\d\.\d\d\.\d{4} \d\d:\d\d")
+SUMMARY_RE = re.compile(
+    r"Max\s*</span>\s*<span>\s*[\d.,]+\s*kWh\s*(?:<small>\s*\(\s*([\d.,]+)\s*kW\s*\)\s*</small>)?"
+    r".*?Verbrauch\s*</span>\s*<span>\s*([\d.,]+)\s*kWh",
     re.S,
 )
+
+
+def _num(text: str) -> float:
+    return float(text.replace(".", "").replace(",", "."))
+
+
+def _plain(block: str) -> str:
+    """Text of a <title> element: entities decoded, tags removed, whitespace collapsed."""
+    text = unescape(unescape(block))
+    text = re.sub(r"<[^>]*>", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
 TITLE_RE = re.compile(r"<title>([^<]{0,120})</title>", re.S)
 
 
@@ -255,14 +275,22 @@ def page_summary(html: str) -> str:
 def parse_all_values(html: str) -> dict[date, list[tuple[int, int, float]]]:
     """Return {day: [(hour, minute, kWh)]} for all days shown on the page."""
     result: dict[date, dict[tuple[int, int], float]] = {}
-    for m in VALUE_RE.finditer(html):
+    for block in TITLE_BLOCK_RE.findall(html):
+        m = POINT_RE.search(_plain(block))
+        if not m:
+            continue
         dd, mm, yyyy, hh, mi, kwh = m.groups()
         try:
             day = date(int(yyyy), int(mm), int(dd))
         except ValueError:
             continue
-        result.setdefault(day, {})[(int(hh), int(mi))] = float(kwh.replace(".", "").replace(",", "."))
+        result.setdefault(day, {})[(int(hh), int(mi))] = _num(kwh)
     return {d: [(h, mi, v) for (h, mi), v in sorted(x.items())] for d, x in result.items()}
+
+
+def parse_summaries(html: str) -> list[tuple[float | None, float]]:
+    """Official [(peak kW, total kWh)] of the comparison slots, in page order (ZR1, ZR2)."""
+    return [(_num(kw) if kw else None, _num(total)) for kw, total in SUMMARY_RE.findall(html)]
 
 
 def parse_values(html: str, day: date) -> list[tuple[int, int, float]]:
@@ -570,6 +598,9 @@ class KngClient:
         return form
 
     async def select_anlage(self, anlage: Anlage) -> None:
+        if anlage.index and "selVK" not in self._html:
+            # Pages after a postback have no plant list: open the page fresh.
+            await self._request("GET", urljoin(BASE_URL, CONSUMPTION_PATH), "Messwerte öffnen")
         current = next((a for a in parse_anlagen(self._html) if a.selected), None)
         if anlage.index and (current is None or current.index != anlage.index):
             await self._postback(
@@ -619,6 +650,25 @@ class KngClient:
         self.last_page = self._html
         return parse_values(self._html, day)
 
+    def official_day(self, day: date) -> tuple[float | None, float] | None:
+        """Official (peak kW, total kWh) for a day shown in ZR1 or ZR2 of the last page."""
+        form = find_form(self.last_page, "frmSM")
+        sums = parse_summaries(self.last_page)
+        if form is None or not sums:
+            return None
+        for i, slot in enumerate(("ZR1", "ZR2")):
+            try:
+                shown = date(
+                    int(form.fields.get(f"dd{slot}Jahr", "0")),
+                    int(form.fields.get(f"dd{slot}Monat", "0")),
+                    int(form.fields.get(f"dd{slot}Tag", "0")),
+                )
+            except ValueError:
+                continue
+            if shown == day and i < len(sums):
+                return sums[i]
+        return None
+
     def page_info(self) -> str:
         """Non-personal description of the current measurement page."""
         form = find_form(self._html, "frmSM")
@@ -630,8 +680,13 @@ class KngClient:
                 form.fields.get("ddZR2Tag"), form.fields.get("ddZR2Monat"), form.fields.get("ddZR2Jahr"),
                 (form.fields.get("ddDevices") or "?").split("|")[5:6], form.fields.get("ddPeriodCompare"),
             )
+        probe = ""
+        m = re.search(r"<title>(?:(?!</title>).){0,10}\d\d(?:(?!</title>).){0,100}</title>", self._html, re.S)
+        if m:
+            probe = re.sub(r"\d", "9", m.group(0))
+            probe = "; Muster: " + json.dumps(probe)[:160]
         return (
-            f"{sel}; Tage mit Werten: {', '.join(f'{d:%d.%m.}' for d in days) or 'keine'}; "
+            f"{sel}{probe}; Tage mit Werten: {', '.join(f'{d:%d.%m.}' for d in days) or 'keine'}; "
             f"<title>={self._html.count('<title>')}, kWh={self._html.count('kWh')}, "
             f"svg={self._html.count('<svg')}; {page_summary(self._html)}"
         )
