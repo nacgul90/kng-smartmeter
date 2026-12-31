@@ -180,24 +180,76 @@ class Anlage:
     index: str  # carousel id, e.g. "vk0"
     name: str  # address shown in the portal
     zaehlpunkt: str = ""
+    selected: bool = False
+
+
+class _AnlagenParser(HTMLParser):
+    """Collect carousel entries: elements with id vkN and onclick selVK(...)."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.entries: list[dict[str, Any]] = []
+        self._cur: dict[str, Any] | None = None
+        self._depth = 0
+        self._small_depth: int | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        a = {k: (v or "") for k, v in attrs}
+        if self._cur is None:
+            if re.fullmatch(r"vk\d+", a.get("id", "")) and "selVK" in a.get("onclick", ""):
+                self._cur = {
+                    "id": a["id"],
+                    "selected": "selected" in a.get("class", "").split(),
+                    "small": [],
+                }
+                self._depth = 1 if tag not in VOID_TAGS else 0
+            return
+        if tag in VOID_TAGS:
+            if tag == "br" and self._small_depth is not None:
+                self._cur["small"].append("\n")
+            return
+        self._depth += 1
+        if "text-small" in a.get("class", "").split():
+            self._small_depth = self._depth
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._cur is None or tag in VOID_TAGS:
+            return
+        if self._small_depth is not None and self._depth == self._small_depth:
+            self._small_depth = None
+        self._depth -= 1
+        if self._depth <= 0:
+            self.entries.append(self._cur)
+            self._cur = None
+
+    def handle_data(self, data: str) -> None:
+        if self._cur is not None and self._small_depth is not None:
+            self._cur["small"].append(data)
+
+
+VOID_TAGS = {"br", "img", "input", "meta", "link", "hr", "source", "wbr", "col", "area", "base"}
 
 
 def parse_anlagen(html: str) -> list[Anlage]:
+    parser = _AnlagenParser()
+    parser.feed(html)
     result = []
-    for m in re.finditer(
-        r'<div id="(vk\d+)" onclick="selVK\(this\)"[^>]*>(.*?)</div></div></div></div>',
-        html,
-        re.S,
-    ):
-        text = m.group(2)
-        small = re.search(r'class="text-small">(.*?)(?:</div>|$)', text, re.S)
-        name = ""
-        if small:
-            name = re.split(r"<br\s*/?>", small.group(1))[0]
-            name = re.sub(r"<[^>]+>", " ", name)
-            name = re.sub(r"\s+", " ", unescape(name)).strip()
-        result.append(Anlage(index=m.group(1), name=name or m.group(1)))
+    for entry in parser.entries:
+        text = "".join(entry["small"])
+        first = next((ln.strip() for ln in text.split("\n") if ln.strip()), "")
+        name = re.sub(r"\s+", " ", first) or entry["id"]
+        result.append(Anlage(index=entry["id"], name=name, selected=entry["selected"]))
     return result
+
+
+def page_summary(html: str) -> str:
+    """Non-personal description of a page, for error messages."""
+    return (
+        f"Seite '{page_title(html)}', {len(html)} Zeichen, "
+        f"selVK={html.count('selVK')}, frmSM={'frmSM' in html}, "
+        f"ddAnlagen={'ddAnlagen' in html}, Logout={'Logout.aspx' in html}, "
+        f"Werte={len(VALUE_RE.findall(html))}"
+    )
 
 
 def parse_values(html: str, day: date) -> list[tuple[int, int, float]]:
@@ -414,13 +466,19 @@ class KngClient:
     async def open_consumption(self) -> list[Anlage]:
         await self._request("GET", urljoin(BASE_URL, CONSUMPTION_PATH), "Messwerte öffnen")
         if not self._logged_in:
-            raise KngError("Messwerte öffnen", f"Nicht angemeldet ({page_title(self._html)})")
-        return parse_anlagen(self._html)
+            raise KngError("Messwerte öffnen", f"Nicht angemeldet: {page_summary(self._html)}")
+        anlagen = parse_anlagen(self._html)
+        if not anlagen and find_form(self._html, "frmSM") is not None:
+            # No carousel: use the meter point that is shown.
+            anlagen = [Anlage(index="", name="Strom", selected=True)]
+        if not anlagen:
+            raise KngError("Messwerte öffnen", f"Keine Anlagen erkannt: {page_summary(self._html)}")
+        return anlagen
 
     async def _postback(self, target: str, changes: dict[str, str], step: str) -> None:
         form = find_form(self._html, "frmSM")
         if form is None:
-            raise KngError(step, f"Formular nicht gefunden ({page_title(self._html)})")
+            raise KngError(step, f"Formular nicht gefunden: {page_summary(self._html)}")
         data = dict(form.fields)
         data.update(changes)
         data["__EVENTTARGET"] = target
@@ -430,14 +488,12 @@ class KngClient:
     def _form(self) -> Form:
         form = find_form(self._html, "frmSM")
         if form is None:
-            raise KngError("Messwerte", f"Formular nicht gefunden ({page_title(self._html)})")
+            raise KngError("Messwerte", f"Formular nicht gefunden: {page_summary(self._html)}")
         return form
 
     async def select_anlage(self, anlage: Anlage) -> None:
-        selected = re.search(
-            r'<div id="(vk\d+)" onclick="selVK\(this\)" class="[^"]*\bselected\b', self._html
-        )
-        if not selected or selected.group(1) != anlage.index:
+        current = next((a for a in parse_anlagen(self._html) if a.selected), None)
+        if anlage.index and (current is None or current.index != anlage.index):
             await self._postback(
                 "btVKSelect", {"hfVKSelIndex": anlage.index}, f"Anlage {anlage.name} wählen"
             )

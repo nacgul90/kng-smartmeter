@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import UnitOfEnergy, UnitOfPower
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -18,14 +18,25 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: KngConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
-    entities: list[SensorEntity] = []
-    for key in coordinator.data:
-        entities += [
-            KngDaySensor(coordinator, key),
-            KngMaxPowerSensor(coordinator, key),
-            KngDateSensor(coordinator, key),
-        ]
-    async_add_entities(entities)
+    known: set[str] = set()
+
+    @callback
+    def _add_new() -> None:
+        entities: list[SensorEntity] = []
+        for key in coordinator.data or {}:
+            if key in known:
+                continue
+            known.add(key)
+            entities += [
+                KngDaySensor(coordinator, key),
+                KngMaxPowerSensor(coordinator, key),
+                KngDateSensor(coordinator, key),
+            ]
+        if entities:
+            async_add_entities(entities)
+
+    _add_new()
+    entry.async_on_unload(coordinator.async_add_listener(_add_new))
 
 
 class _Base(CoordinatorEntity[KngCoordinator], SensorEntity):
