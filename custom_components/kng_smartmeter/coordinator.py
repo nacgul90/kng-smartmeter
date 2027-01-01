@@ -24,6 +24,7 @@ from homeassistant.components.recorder.models import (
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
+    statistics_during_period,
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_EMAIL, CONF_PASSWORD, UnitOfEnergy, UnitOfPower
@@ -33,12 +34,14 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util.unit_conversion import EnergyConverter, PowerConverter
 
-from .api import KngAuthError, KngClient, KngError, parse_all_values
+from .api import KngAuthError, KngClient, KngDetail, KngError, parse_all_values
 from .const import DOMAIN, INITIAL_DAYS, TIMEZONE, UPDATE_HOURS
 
 _LOGGER = logging.getLogger(__name__)
 TZ = ZoneInfo(TIMEZONE)
 NOTIFICATION_ID = f"{DOMAIN}_fehler"
+NACHLADEN_ID = f"{DOMAIN}_nachladen"
+NACHLADEN_VERSUCHE = 3
 
 
 @dataclass
@@ -51,6 +54,9 @@ class AnlageData:
     last_day_kwh: float | None = None
     last_day_max_kw: float | None = None
     last_day_max_time: datetime | None = None
+    # Older months fetched once from the portal downloads
+    nachgeladen: bool = False
+    nachlade_versuche: int = 0
 
 
 def anlage_key(name: str, index: str) -> str:
@@ -170,6 +176,8 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                         if x.get("last_day_max_time")
                         else None
                     ),
+                    nachgeladen=bool(x.get("nachgeladen")),
+                    nachlade_versuche=int(x.get("nachlade_versuche") or 0),
                 )
             except (KeyError, ValueError):
                 continue
@@ -186,6 +194,8 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                     "last_day_max_time": (
                         v.last_day_max_time.isoformat() if v.last_day_max_time else None
                     ),
+                    "nachgeladen": v.nachgeladen,
+                    "nachlade_versuche": v.nachlade_versuche,
                 }
                 for k, v in data.items()
             }
@@ -196,7 +206,9 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
         if self.data and all(v.last_day == yesterday for v in self.data.values()):
             # Everything up to yesterday is there: no login needed, unless the
             # power statistics (new in 0.2.0) still have to be filled.
-            if all([await self._last_stat(power_statistic_id(k), "max") for k in self.data]):
+            if all([await self._last_stat(power_statistic_id(k), "max") for k in self.data]) and all(
+                v.nachgeladen or v.nachlade_versuche >= NACHLADEN_VERSUCHE for v in self.data.values()
+            ):
                 return self.data
         await client.login()
         anlagen = await client.open_consumption()
@@ -231,7 +243,8 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                 power_last = 0.0
                 # Power is new: fill it for the same days as the energy.
                 first_day = min(first_day, start_day)
-            if first_day > yesterday and data.last_day is not None:
+            nachladen = not data.nachgeladen and data.nachlade_versuche < NACHLADEN_VERSUCHE
+            if first_day > yesterday and data.last_day is not None and not nachladen:
                 continue
             await client.select_anlage(anlage)
             zp = anlage.zaehlpunkt
@@ -321,6 +334,27 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                     f"Werte {anlage.name}",
                     f"Keine Viertelstundenwerte erkannt ({len(leer)} Tage versucht): {client.page_info()}",
                 )
+            if nachladen:
+                try:
+                    merged = await self._nachladen(client, anlage, stat_id, power_id, stats, pstats)
+                except KngError as err:
+                    data.nachlade_versuche += 1
+                    _LOGGER.warning("Nachladen %s fehlgeschlagen: %s", anlage.name, err)
+                    notify_create(
+                        self.hass,
+                        f"Die älteren Monate von {anlage.name} ließen sich nicht nachladen "
+                        f"(Versuch {data.nachlade_versuche} von {NACHLADEN_VERSUCHE}). "
+                        "Die täglichen Werte kommen trotzdem.\n\n"
+                        f"**Schritt:** {err.step}\n\n**Details:** {err.detail}\n\n"
+                        "**Verlauf:**\n" + "\n".join(f"- {t}" for t in client.trace[-10:]),
+                        title="KNG Smart Meter",
+                        notification_id=NACHLADEN_ID,
+                    )
+                else:
+                    if merged is not None:
+                        stats, pstats = merged
+                    data.nachgeladen = True
+                    notify_dismiss(self.hass, NACHLADEN_ID)
             if stats:
                 async_add_external_statistics(
                     self.hass,
@@ -350,6 +384,122 @@ class KngCoordinator(DataUpdateCoordinator[dict[str, AnlageData]]):
                     pstats,
                 )
         return result
+
+    async def _nachladen(
+        self,
+        client: KngClient,
+        anlage: Any,
+        stat_id: str,
+        power_id: str,
+        stats: list[StatisticData],
+        pstats: list[StatisticData],
+    ) -> tuple[list[StatisticData], list[StatisticData]] | None:
+        """Fetch all months from the portal downloads and rebuild both statistics.
+
+        Energy sums are recomputed from the first quarter hour, so older hours can be
+        added in front of what is already there.
+        """
+        detail = KngDetail(client)
+        erster = await detail.select(anlage)
+        if erster is None:
+            return None
+        heute = datetime.now(TZ).date()
+        qh: dict[float, float] = {}
+        y, m = erster.year, erster.month
+        monate = 0
+        while (y, m) <= (heute.year, heute.month):
+            werte = await detail.month(y, m)
+            monate += 1
+            for start, kwh in werte or []:
+                qh[start.timestamp()] = kwh
+            y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        if not qh:
+            raise KngError(f"Nachladen {anlage.name}", f"Keine Werte in {monate} Monaten")
+        # Before the quarter hours the portal only has one value per day.
+        tage: dict[float, float] = {}
+        try:
+            for value, ab, bis in detail.daily_devices():
+                bis = min(bis, erster - timedelta(days=1))
+                if ab > bis:
+                    continue
+                await detail.use_device(value)
+                y, m = ab.year, ab.month
+                while (y, m) <= (bis.year, bis.month):
+                    for start, kwh in await detail.month(y, m) or []:
+                        if ab <= start.date() <= bis:
+                            tage[start.timestamp()] = kwh
+                    monate += 1
+                    y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+        except KngError as err:
+            _LOGGER.warning("Tageswerte %s nicht geladen: %s", anlage.name, err)
+        # Hours: energy, and quarter-hour power (kWh * 4) for min/max.
+        energie: dict[float, float] = {}
+        leistung: dict[float, list[float]] = {}
+        for ts, kwh in qh.items():
+            h = ts - ts % 3600
+            energie[h] = energie.get(h, 0.0) + kwh
+            leistung.setdefault(h, []).append(kwh * 4)
+        # What is already stored (or about to be) and not covered by the downloads.
+        alt_e, alt_p = await self._stored_hours(stat_id, power_id)
+        for s in stats:
+            alt_e[s["start"].timestamp()] = s["state"]
+        for s in pstats:
+            alt_p[s["start"].timestamp()] = (s["mean"], s["min"], s["max"])
+        for ts, v in tage.items():
+            energie.setdefault(ts, v)
+        for ts, v in alt_e.items():
+            energie.setdefault(ts, v)
+        new_e: list[StatisticData] = []
+        total = 0.0
+        for ts in sorted(energie):
+            total += energie[ts]
+            new_e.append(
+                StatisticData(
+                    start=datetime.fromtimestamp(ts, TZ), state=round(energie[ts], 3), sum=round(total, 3)
+                )
+            )
+        new_p: list[StatisticData] = []
+        for ts in sorted(set(leistung) | set(alt_p)):
+            if ts in leistung:
+                werte = leistung[ts]
+                mean, lo, hi = energie[ts], min(werte), max(werte)
+            else:
+                mean, lo, hi = alt_p[ts]
+            new_p.append(
+                StatisticData(
+                    start=datetime.fromtimestamp(ts, TZ), mean=round(mean, 3), min=round(lo, 3), max=round(hi, 3)
+                )
+            )
+        _LOGGER.info(
+            "%s: %d Monate nachgeladen, %d Stunden, %d Tageswerte, %.2f kWh", anlage.name, monate, len(new_e), len(tage), total
+        )
+        client.trace.append(f"Nachladen {anlage.name}: {monate} Monate")
+        # Back to the comparison page for the daily values of the next plant.
+        await client.open_consumption()
+        return new_e, new_p
+
+    async def _stored_hours(
+        self, stat_id: str, power_id: str
+    ) -> tuple[dict[float, float], dict[float, tuple[float, float, float]]]:
+        """Hourly rows already in the database."""
+        start = datetime(2000, 1, 1, tzinfo=TZ)
+        rows = await get_instance(self.hass).async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            start,
+            None,
+            {stat_id, power_id},
+            "hour",
+            None,
+            {"state", "mean", "min", "max"},
+        )
+        e = {r["start"]: r["state"] for r in rows.get(stat_id, []) if r.get("state") is not None}
+        p = {
+            r["start"]: (r["mean"], r["min"], r["max"])
+            for r in rows.get(power_id, [])
+            if r.get("max") is not None
+        }
+        return e, p
 
     async def _last_stat(self, stat_id: str, kind: str) -> dict[str, Any] | None:
         last = await get_instance(self.hass).async_add_executor_job(

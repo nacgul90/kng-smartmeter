@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from html import unescape
 from html.parser import HTMLParser
 import json
@@ -19,10 +19,11 @@ import logging
 import re
 from typing import Any
 from urllib.parse import urljoin, urlsplit
+from zoneinfo import ZoneInfo
 
 import aiohttp
 
-from .const import BASE_URL
+from .const import BASE_URL, TIMEZONE
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -601,7 +602,7 @@ class KngClient:
         return form
 
     async def select_anlage(self, anlage: Anlage) -> None:
-        if anlage.index and "selVK" not in self._html:
+        if "vergleich" not in (urlsplit(self._url).query or "") or (anlage.index and "selVK" not in self._html):
             # Pages after a postback have no plant list: open the page fresh.
             await self._request("GET", urljoin(BASE_URL, CONSUMPTION_PATH), "Messwerte öffnen")
         current = next((a for a in parse_anlagen(self._html) if a.selected), None)
@@ -693,3 +694,160 @@ class KngClient:
             f"<title>={self._html.count('<title>')}, kWh={self._html.count('kWh')}, "
             f"svg={self._html.count('<svg')}; {page_summary(self._html)}"
         )
+
+
+DETAIL_PATH = "Verbrauch?typ=detail"
+CSV_LINE_RE = re.compile(
+    r"^(\d\d)\.(\d\d)\.(\d{4}) (\d\d):(\d\d);[^;\n]*;[^;\n]*;[^;\n]*;[^;\n]*;[^;\n]*;[^;\n]*;"
+    r"(\d+(?:,\d+)?);kWh",
+    re.M,
+)
+
+
+def parse_csv(text: str) -> list[tuple[datetime, float]]:
+    """Quarter hours of a portal download: [(start with time zone, kWh)].
+
+    In October the hour 02:00-03:00 appears twice: first summer time, then winter time.
+    """
+    tz = ZoneInfo(TIMEZONE)
+    result: list[tuple[datetime, float]] = []
+    seen: set[tuple[int, ...]] = set()
+    for dd, mm, yyyy, hh, mi, kwh in CSV_LINE_RE.findall(text):
+        key = (int(yyyy), int(mm), int(dd), int(hh), int(mi))
+        fold = 1 if key in seen else 0
+        seen.add(key)
+        start = datetime(*key, tzinfo=tz, fold=fold)
+        result.append((start, _num(kwh)))
+    return result
+
+
+def _qh_device(form: Form, art: str = "QH") -> tuple[str, date] | None:
+    """Quarter-hour ("QH") or daily ("D") device: (option value, first day with values)."""
+    wort = "Viertelstunde" if art == "QH" else "Tageswerte"
+    for value, text in form.options.get("ddDevices", []):
+        parts = value.split("|")
+        if wort in text or (len(parts) > 5 and parts[5] == art):
+            try:
+                return value, datetime.strptime(parts[1], "%Y%m%d").date()
+            except (IndexError, ValueError):
+                return value, date(2000, 1, 1)
+    return None
+
+
+class KngDetail:
+    """Monthly downloads from the detail page ("Profil herunterladen")."""
+
+    def __init__(self, client: KngClient) -> None:
+        self.c = client
+
+    async def select(self, anlage: Anlage) -> date | None:
+        """Open the detail page for a plant; return the first day with quarter hours."""
+        c = self.c
+        await c._request("GET", urljoin(BASE_URL, DETAIL_PATH), "Detailseite öffnen")
+        current = next((a for a in parse_anlagen(c._html) if a.selected), None)
+        if anlage.index and (current is None or current.index != anlage.index):
+            await c._postback("btVKSelect", {"hfVKSelIndex": anlage.index}, f"Detail {anlage.name} wählen")
+            if "detail" not in (urlsplit(c._url).query or ""):
+                await c._request("GET", urljoin(BASE_URL, DETAIL_PATH), "Detailseite öffnen")
+        form = c._form()
+        zp = next(
+            (v.split("|")[0] for v, _ in form.options.get("ddAnlagen", []) if v == form.fields.get("ddAnlagen")),
+            "",
+        )
+        if anlage.zaehlpunkt and zp and zp != anlage.zaehlpunkt:
+            raise KngError(f"Detail {anlage.name}", "Falsche Anlage auf der Detailseite")
+        dev = _qh_device(form)
+        if dev is None:
+            return None
+        if form.fields.get("ddDevices") != dev[0]:
+            await c._postback("ddDevices", {"ddDevices": dev[0]}, "Detail Viertelstundenwerte wählen")
+            form = c._form()
+        if form.fields.get("GRPpGranularity") != "rbGranularityOriginal":
+            await c._postback(
+                "rbGranularityOriginal", {"GRPpGranularity": "rbGranularityOriginal"}, "Detail ¼-Stundenwerte"
+            )
+        return dev[1]
+
+    def daily_devices(self) -> list[tuple[str, date, date]]:
+        """Daily-value devices (before the quarter hours): [(option value, first day, last day)]."""
+        result = []
+        for value, text in self.c._form().options.get("ddDevices", []):
+            parts = value.split("|")
+            if "Tageswerte" in text or (len(parts) > 5 and parts[5] == "D"):
+                try:
+                    result.append(
+                        (
+                            value,
+                            datetime.strptime(parts[1], "%Y%m%d").date(),
+                            datetime.strptime(parts[2], "%Y%m%d").date(),
+                        )
+                    )
+                except (IndexError, ValueError):
+                    continue
+        return sorted(result, key=lambda d: d[1])
+
+    async def use_device(self, value: str) -> None:
+        if self.c._form().fields.get("ddDevices") != value:
+            await self.c._postback("ddDevices", {"ddDevices": value}, "Detail Tageswerte wählen")
+
+    async def month(self, year: int, month: int) -> list[tuple[datetime, float]] | None:
+        """Download one month; None if the portal does not offer it."""
+        c = self.c
+        step = f"Monat {month:02d}.{year}"
+        form = c._form()
+        if form.fields.get("ddJahr") != str(year):
+            if str(year) not in [v for v, _ in form.options.get("ddJahr", [])]:
+                return None
+            await c._postback("ddJahr", {"ddJahr": str(year)}, f"{step} Jahr wählen")
+            form = c._form()
+        mm = f"{month:02d}"
+        if mm not in [v for v, _ in form.options.get("ddMonat", [])]:
+            return None
+        tage = [v for v, _ in form.options.get("ddTag", [])]
+        if (
+            form.fields.get("ddPeriod") != "Zeitraum: Monat"
+            or form.fields.get("ddMonat") != mm
+            or "-" not in form.fields.get("ddTag", "")
+        ):
+            await c._postback(
+                "ddMonat",
+                {"ddPeriod": "Zeitraum: Monat", "ddMonat": mm, "ddTag": tage[0] if tage else ""},
+                f"{step} wählen",
+            )
+            form = c._form()
+            if form.fields.get("ddMonat") != mm:
+                raise KngError(step, f"Monat nicht gewählt: {c.page_info()}")
+            if "-" not in form.fields.get("ddTag", ""):
+                tage = [v for v, _ in form.options.get("ddTag", [])]
+                await c._postback("ddTag", {"ddPeriod": "Zeitraum: Monat", "ddTag": tage[0]}, f"{step} ganzer Monat")
+                form = c._form()
+        data = dict(form.fields)
+        data["__EVENTTARGET"] = "btDownload"
+        data["__EVENTARGUMENT"] = ""
+        url = urljoin(c._url, unescape(form.action)) if form.action else c._url
+        try:
+            async with c._session.post(
+                url,
+                data=data,
+                headers={"User-Agent": USER_AGENT, "Accept-Language": "de-AT,de;q=0.9"},
+                timeout=aiohttp.ClientTimeout(total=120),
+            ) as resp:
+                raw = await resp.read()
+                ctype = resp.headers.get("Content-Type", "")
+                c.trace.append(f"{step} herunterladen: {resp.status} {ctype[:40]} {len(raw)} Bytes")
+                if resp.status >= 400:
+                    raise KngError(step, f"HTTP {resp.status} beim Herunterladen")
+        except (aiohttp.ClientError, asyncio.TimeoutError) as err:
+            raise KngError(step, f"Verbindungsfehler: {err}") from err
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = raw.decode("latin-1")
+        if "<html" in text[:2000].lower() or "<form" in text[:5000].lower():
+            # Not a file: maybe a message from the portal. Keep the page for the next steps.
+            c._html = text
+            raise KngError(step, f"Statt einer Datei kam eine Seite: {page_summary(text)}")
+        werte = parse_csv(text)
+        if not werte and text.strip() and not text.lstrip().startswith("Startdatum"):
+            raise KngError(step, f"Datei nicht lesbar ({ctype[:40]}, {len(raw)} Bytes, Kopf: {text[:60]!r})")
+        return werte
